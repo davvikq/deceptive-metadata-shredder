@@ -35,8 +35,11 @@ class DiffRow:
 
 
 def compute_diff(original: FileReport, cleaned: FileReport) -> list[DiffRow]:
-    orig_dict = {field.key: field for field in original.fields}
-    clean_dict = {field.key: field for field in cleaned.fields}
+    def identity(field: MetaField) -> str:
+        return (field.exiftool_tag or field.key).lower()
+
+    orig_dict = {identity(field): field for field in original.fields}
+    clean_dict = {identity(field): field for field in cleaned.fields}
     all_keys = sorted(set(orig_dict) | set(clean_dict))
 
     rows: list[DiffRow] = []

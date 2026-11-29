@@ -26,12 +26,21 @@ from rich.text import Text
 from watchdog.observers import Observer
 
 from dms import __version__
-from dms.config import require_exiftool
 from dms.core import analyzer
+from dms.core.cleanup import clean_residual_tags
 from dms.core.device_db import get_all_devices, get_all_makes, get_models_by_make, get_random_device, get_random_vintage
 from dms.core.error_messages import classify_exiftool_error, get_error
-from dms.core.exiftool_tags import validate_exif_tag
-from dms.core.models import FileReport, MetaField, SpoofProfile, parse_metadata_datetime
+from dms.core.models import FileReport, MetaField, SpoofProfile
+from dms.core.report_state import (
+    apply_statuses as _apply_cli_statuses,
+    canonical_key as _canonical_key,
+    changed_categories as _changed_categories,
+    date_anchor as _extract_anchor_date,
+    field_aliases as _field_aliases,
+    matches_field_keys as _matches_field_keys,
+    report_diff as _report_diff,
+    risk_count as _risk_count,
+)
 from dms.core.sanitizer import OutputPathError, build_output_path, remove_all
 from dms.core.spoofer import (
     _existing_author_fields,
@@ -40,7 +49,7 @@ from dms.core.spoofer import (
     apply_spoof,
     set_filesystem_dates,
 )
-from dms.core.utils import EXIFTOOL_TEXT_KWARGS, EXIFTOOL_TIMEOUT, get_subprocess_flags, remove_exiftool_signature
+from dms.core.utils import EXIFTOOL_TEXT_KWARGS, EXIFTOOL_TIMEOUT, get_subprocess_flags
 from dms.interfaces.watcher import DMSEventHandler
 
 
@@ -243,102 +252,6 @@ def _field_value(value: Any) -> str:
         return "—"
     text = str(value).strip()
     return text if len(text) <= 80 else f"{text[:77]}..."
-
-
-def _canonical_key(value: str) -> str:
-    return "".join(char.lower() for char in str(value) if char.isalnum())
-
-
-def _field_aliases(field: MetaField) -> set[str]:
-    aliases = {
-        _canonical_key(field.key),
-        _canonical_key(field.label),
-        _canonical_key(field.exiftool_tag),
-        _canonical_key(field.exiftool_tag.split(":")[-1]),
-        _canonical_key(field.exiftool_tag.split(".")[-1]),
-    }
-    return {item for item in aliases if item}
-
-
-def _matches_field_keys(field: MetaField, keys: set[str]) -> bool:
-    if not keys:
-        return False
-    qualified = {_canonical_key(key) for key in keys if ":" in key}
-    unqualified = {_canonical_key(key) for key in keys if ":" not in key}
-    if qualified and _canonical_key(field.exiftool_tag) in qualified:
-        return True
-    if unqualified and (_field_aliases(field) & unqualified):
-        return True
-    return False
-
-
-def _apply_cli_statuses(report: FileReport, spoofed_keys: set[str] | None = None, removed_keys: set[str] | None = None) -> None:
-    spoofed = set(spoofed_keys or set())
-    removed = set(removed_keys or set())
-    for field in report.fields:
-        if _matches_field_keys(field, removed):
-            field.status = "removed"
-        elif _matches_field_keys(field, spoofed):
-            field.status = "spoofed"
-        else:
-            field.status = "risk" if field.is_sensitive else "clean"
-
-
-def _report_diff(before: FileReport, after: FileReport) -> tuple[set[str], set[str]]:
-    """Return field tags that actually changed and tags that disappeared."""
-
-    after_values: dict[str, set[str]] = {}
-    for field in after.fields:
-        tag_id = (field.exiftool_tag or field.key).lower()
-        after_values.setdefault(tag_id, set()).add(str(field.value))
-    before_tags = {(field.exiftool_tag or field.key).lower() for field in before.fields}
-
-    changed: set[str] = set()
-    removed: set[str] = set()
-    for field in before.fields:
-        if field.is_computed or not field.is_sensitive or field.key in analyzer.FILESYSTEM_DATE_KEYS:
-            continue
-        tag = field.exiftool_tag or field.key
-        values = after_values.get(tag.lower())
-        if values is None:
-            removed.add(tag)
-        elif str(field.value) not in values:
-            changed.add(tag)
-    for field in after.fields:
-        tag = field.exiftool_tag or field.key
-        if (
-            tag.lower() not in before_tags
-            and not field.is_computed
-            and field.is_sensitive
-            and field.key not in analyzer.FILESYSTEM_DATE_KEYS
-        ):
-            changed.add(tag)
-    return changed, removed
-
-
-def _effective_category(field: MetaField) -> str:
-    if field.category == "gps" or field.key.startswith("GPS"):
-        return "gps"
-    return field.category
-
-
-def _changed_categories(before: FileReport, after: FileReport, keys: set[str]) -> list[str]:
-    order = ["gps", "device", "author", "dates", "other"]
-    present = {
-        _effective_category(field)
-        for report in (before, after)
-        for field in report.fields
-        if _matches_field_keys(field, keys)
-    }
-    return [category for category in order if category in present]
-
-
-def _risk_count(report: FileReport) -> int:
-    return sum(
-        1
-        for field in report.fields
-        if field.status == "risk" and field.key not in analyzer.FILESYSTEM_DATE_KEYS
-    )
 
 
 def _serialize_report(report: FileReport) -> dict[str, Any]:
@@ -616,50 +529,18 @@ def _validate_mode(mode: str) -> str:
     return normalized
 
 
-def _extract_anchor_date(report: FileReport) -> datetime | None:
-    for field in report.fields:
-        if field.category == "dates" and field.key not in analyzer.FILESYSTEM_DATE_KEYS:
-            parsed = parse_metadata_datetime(field.value)
-            if parsed is not None:
-                return parsed
-    return None
-
-
 def _remove_residual_fields(
     path: Path,
     fields: list[MetaField],
     *,
     fs_date: datetime | None = None,
 ) -> int:
-    removable = [field for field in fields if not field.is_computed]
-    if not removable:
-        return 0
-    exiftool = require_exiftool()
-    args = [exiftool, "-m"]
-    applied = 0
-    for field in removable:
-        try:
-            safe = validate_exif_tag(field.exiftool_tag)
-        except ValueError:
-            logging.warning(
-                "Skipping residual field: file=%s key=%s tag=%r",
-                path,
-                field.key,
-                field.exiftool_tag,
-            )
-            continue
-        args.append(f"-{safe}=")
-        applied += 1
-    if applied == 0:
-        return 0
-    args.extend(["-overwrite_original", str(path)])
-    result = subprocess.run(args, capture_output=True, check=False, timeout=EXIFTOOL_TIMEOUT, creationflags=get_subprocess_flags(), **EXIFTOOL_TEXT_KWARGS)
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "Failed to remove residual fields.")
-    remove_exiftool_signature(path, exiftool)
-    if fs_date is not None:
+    result = clean_residual_tags(path, fields)
+    if not result.ok:
+        raise RuntimeError(result.error or "Failed to remove residual fields.")
+    if result.removed and fs_date is not None:
         set_filesystem_dates(path, fs_date)
-    return applied
+    return result.removed
 
 
 def _residual_fields(report: FileReport, spoofed_keys: set[str]) -> list[MetaField]:

@@ -4,22 +4,19 @@ from __future__ import annotations
 
 import logging
 import queue
-import subprocess
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 from watchdog.events import FileSystemEventHandler
 
-from dms.config import require_exiftool
 from dms.core import analyzer
-from dms.core.exiftool_tags import validate_exif_tag
-from dms.core.models import FileReport, parse_metadata_datetime
+from dms.core.cleanup import clean_residual_tags
+from dms.core.models import FileReport
+from dms.core.report_state import date_anchor, matches_field_keys, report_diff
 from dms.core.sanitizer import remove_all
 from dms.core.spoofer import apply_smart_spoof, set_filesystem_dates
-from dms.core.utils import EXIFTOOL_TEXT_KWARGS, EXIFTOOL_TIMEOUT, get_subprocess_flags, remove_exiftool_signature
 
 WatchCallback = Callable[[Path, int, bool], None]
 
@@ -105,70 +102,24 @@ class DMSEventHandler(FileSystemEventHandler):
 
     def _strip_residual_after_spoof(self, before: FileReport, dest: Path) -> None:
         reloaded = analyzer.analyze(dest)
-        before_values: dict[str, set[str]] = {}
-        for field in before.fields:
-            if field.is_computed or not field.is_sensitive or field.key in analyzer.FILESYSTEM_DATE_KEYS:
-                continue
-            tag_id = (field.exiftool_tag or field.key).lower()
-            before_values.setdefault(tag_id, set()).add(str(field.value))
-
-        changed_tags: set[str] = set()
-        for field in reloaded.fields:
-            if field.is_computed or not field.is_sensitive or field.key in analyzer.FILESYSTEM_DATE_KEYS:
-                continue
-            tag_id = (field.exiftool_tag or field.key).lower()
-            prev = before_values.get(tag_id)
-            if prev is None or str(field.value) not in prev:
-                changed_tags.add(tag_id)
-
+        changed_tags, removed_tags = report_diff(before, reloaded)
         residual = [
             field
             for field in reloaded.fields
             if field.is_sensitive
             and not field.is_computed
             and field.key not in analyzer.FILESYSTEM_DATE_KEYS
-            and (field.exiftool_tag or field.key).lower() not in changed_tags
+            and not matches_field_keys(field, changed_tags | removed_tags)
         ]
         if not residual:
             return
-
-        exiftool = require_exiftool()
-        args = [exiftool, "-m"]
-        applied = 0
-        for field in residual:
-            try:
-                safe = validate_exif_tag(field.exiftool_tag)
-            except ValueError:
-                logging.warning("Skipping residual field: file=%s key=%s tag=%r", dest, field.key, field.exiftool_tag)
-                continue
-            args.append(f"-{safe}=")
-            applied += 1
-        if applied == 0:
-            return
-        args.extend(["-overwrite_original", str(dest)])
-        result = subprocess.run(
-            args,
-            capture_output=True,
-            check=False,
-            timeout=EXIFTOOL_TIMEOUT,
-            creationflags=get_subprocess_flags(),
-            **EXIFTOOL_TEXT_KWARGS,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or "Failed to remove residual fields.")
-        remove_exiftool_signature(dest, exiftool)
-        anchor_date: datetime | None = next(
-            (
-                parsed
-                for field in reloaded.fields
-                if field.category == "dates"
-                and field.key not in analyzer.FILESYSTEM_DATE_KEYS
-                and (parsed := parse_metadata_datetime(field.value)) is not None
-            ),
-            None,
-        )
-        if anchor_date is not None:
-            set_filesystem_dates(dest, anchor_date)
+        result = clean_residual_tags(dest, residual)
+        if not result.ok:
+            raise RuntimeError(result.error or "Failed to remove residual fields.")
+        if result.removed:
+            anchor = date_anchor(reloaded)
+            if anchor is not None:
+                set_filesystem_dates(dest, anchor)
 
     def process(self, path: str | Path) -> None:
         target = Path(path)

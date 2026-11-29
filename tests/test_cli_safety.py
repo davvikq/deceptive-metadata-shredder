@@ -1,8 +1,10 @@
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
+from dms.config import get_exiftool_path
 from dms.core.models import MetaField
 from dms.interfaces import cli
 from dms.core.analyzer import analyze
@@ -322,22 +324,19 @@ def test_expand_batch_inputs_supports_absolute_glob(tmp_path) -> None:
 
 
 def test_remove_residual_fields_uses_minor_flag_strips_signature_and_restores_fs_date(tmp_path, monkeypatch) -> None:
-    import subprocess
     from datetime import datetime
+    from dms.core import cleanup as cleanup_module
 
     target = tmp_path / "photo.jpg"
     target.write_bytes(b"x")
-    calls: list[list[str]] = []
-    sig_calls: list[Path] = []
+    calls: list[tuple[Path, list[str]]] = []
     fs_calls: list[tuple[Path, datetime]] = []
 
-    def fake_run(args, **_kwargs):
-        calls.append(list(args))
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+    def fake_clean(path: Path, fields, **_kwargs):
+        calls.append((path, [field.exiftool_tag for field in fields]))
+        return cleanup_module.CleanupResult(removed=1)
 
-    monkeypatch.setattr(cli, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    monkeypatch.setattr(cli, "remove_exiftool_signature", lambda p, _et: sig_calls.append(p))
+    monkeypatch.setattr(cli, "clean_residual_tags", fake_clean)
     monkeypatch.setattr(cli, "set_filesystem_dates", lambda p, dt: fs_calls.append((p, dt)))
 
     anchor = datetime(2022, 6, 15, 12, 0, 0)
@@ -345,9 +344,25 @@ def test_remove_residual_fields_uses_minor_flag_strips_signature_and_restores_fs
     removed = cli._remove_residual_fields(target, [field], fs_date=anchor)
 
     assert removed == 1
-    assert "-m" in calls[0]
-    assert sig_calls == [target]
+    assert calls == [(target, ["XMP:Rights"])]
     assert fs_calls == [(target, anchor)]
+
+
+@pytest.mark.skipif(not get_exiftool_path(), reason="exiftool is required")
+def test_spoof_residual_strips_signature_and_preserves_spoofed_dates(tmp_path) -> None:
+    source = _copy_fixture(tmp_path)
+
+    result = runner.invoke(
+        cli.app,
+        ["spoof", str(source), "--gps", "remove", "--dates", "shift:-400", "--residual", "--yes"],
+    )
+
+    assert result.exit_code == 0
+    spoofed = source.with_name(f"{source.stem}_spoofed{source.suffix}")
+    report = analyze(spoofed)
+    fields = report.by_key()
+    assert "XMPToolkit" not in fields
+    assert fields["FileModifyDate"].value.split()[0] == fields["DateTimeOriginal"].value.split()[0]
 
 
 def test_batch_and_watch_reject_invalid_mode(tmp_path) -> None:

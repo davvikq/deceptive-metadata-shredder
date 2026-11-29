@@ -7,6 +7,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from dms.core.models import FileReport, MetaField
+from dms.core import cleanup as cleanup_module
 from dms.config import get_exiftool_path
 from dms.core.analyzer import analyze, verify
 from dms.core.models import SpoofProfile
@@ -481,27 +482,24 @@ def test_device_spoof_writes_creator_tool_and_xmp(tmp_path, monkeypatch) -> None
 
 def test_face_id_always_deleted(tmp_path, monkeypatch) -> None:
     """Region Extensions (Face ID) must be nuked via XMP block syntax;
-    non-Region always-delete tags go through standard _run_exiftool_edits."""
+    non-Region always-delete tags go through the shared cleanup helper."""
     import subprocess as _subprocess
+    from dms.core import cleanup as cleanup_module
     from dms.core.constants import REGION_XMP_NUKE_ARGS
 
     source = tmp_path / "source.jpg"
     source.write_bytes(b"jpeg-data")
-    captured_clears: list[list[str]] = []
-    captured_subprocess_args: list[list[str]] = []
+    captured_options: list[list[str]] = []
 
-    def fake_run_edits(destination, clears, writes, *, soft_fail=False):
-        captured_clears.append(list(clears))
-        return True
-
-    def fake_subprocess_run(args, **kwargs):
-        captured_subprocess_args.append(list(args))
-        return _subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+    def fake_cleanup_run(_exiftool, _path, options):
+        captured_options.append(list(options))
+        return _subprocess.CompletedProcess(options, 0, stdout="", stderr="")
 
     monkeypatch.setattr(spoofer_module, "get_exiftool_path", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", fake_run_edits)
-    monkeypatch.setattr(spoofer_module.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cleanup_module, "require_exiftool", lambda: "exiftool")
+    monkeypatch.setattr(cleanup_module, "run_exiftool_with_argfile", fake_cleanup_run)
+    monkeypatch.setattr(cleanup_module, "remove_exiftool_signature", lambda *args: None)
 
     report = FileReport(
         path=source,
@@ -517,19 +515,17 @@ def test_face_id_always_deleted(tmp_path, monkeypatch) -> None:
 
     apply_smart_spoof(report)
 
-    # Region tags are nuked via subprocess.run with REGION_XMP_NUKE_ARGS
     nuke_calls = [
-        args for args in captured_subprocess_args
-        if any(nuke_arg in args for nuke_arg in REGION_XMP_NUKE_ARGS)
+        options for options in captured_options
+        if any(nuke_arg in options for nuke_arg in REGION_XMP_NUKE_ARGS)
     ]
-    assert len(nuke_calls) >= 1, f"Expected Region nuke call, got: {captured_subprocess_args}"
+    assert len(nuke_calls) >= 1, f"Expected Region nuke call, got: {captured_options}"
     nuke_args_flat = nuke_calls[0]
     assert "-XMP:RegionInfo=" in nuke_args_flat
     assert "-XMP-mwg-rs:Regions=" in nuke_args_flat
 
-    # Non-Region always-delete tag (AccelerationVector) goes through _run_exiftool_edits
-    all_clears = [tag for batch in captured_clears for tag in batch]
-    assert "EXIF:AccelerationVector" in all_clears
+    all_options = [option for batch in captured_options for option in batch]
+    assert "-EXIF:AccelerationVector=" in all_options
 
 
 def test_region_area_tags_nuked_via_xmp_blocks(tmp_path, monkeypatch) -> None:
@@ -539,19 +535,17 @@ def test_region_area_tags_nuked_via_xmp_blocks(tmp_path, monkeypatch) -> None:
 
     source = tmp_path / "source.jpg"
     source.write_bytes(b"jpeg-data")
-    captured_subprocess_args: list[list[str]] = []
+    captured_options: list[list[str]] = []
 
-    def fake_run_edits(destination, clears, writes, *, soft_fail=False):
-        return True
-
-    def fake_subprocess_run(args, **kwargs):
-        captured_subprocess_args.append(list(args))
-        return _subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+    def fake_cleanup_run(_exiftool, _path, options):
+        captured_options.append(list(options))
+        return _subprocess.CompletedProcess(options, 0, stdout="", stderr="")
 
     monkeypatch.setattr(spoofer_module, "get_exiftool_path", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", fake_run_edits)
-    monkeypatch.setattr(spoofer_module.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cleanup_module, "require_exiftool", lambda: "exiftool")
+    monkeypatch.setattr(cleanup_module, "run_exiftool_with_argfile", fake_cleanup_run)
+    monkeypatch.setattr(cleanup_module, "remove_exiftool_signature", lambda *args: None)
 
     report = FileReport(
         path=source,
@@ -567,10 +561,10 @@ def test_region_area_tags_nuked_via_xmp_blocks(tmp_path, monkeypatch) -> None:
     apply_smart_spoof(report)
 
     nuke_calls = [
-        args for args in captured_subprocess_args
-        if any(nuke_arg in args for nuke_arg in REGION_XMP_NUKE_ARGS)
+        options for options in captured_options
+        if any(nuke_arg in options for nuke_arg in REGION_XMP_NUKE_ARGS)
     ]
-    assert len(nuke_calls) >= 1, "Region nuke subprocess call not found"
+    assert len(nuke_calls) >= 1, "Region nuke call not found"
     nuke_flat = nuke_calls[0]
     assert "-XMP:RegionInfo=" in nuke_flat
     assert "-XMP-mwg-rs:Regions=" in nuke_flat
@@ -579,20 +573,19 @@ def test_region_area_tags_nuked_via_xmp_blocks(tmp_path, monkeypatch) -> None:
 
 def test_reports_info_code_when_region_cleanup_fails(tmp_path, monkeypatch) -> None:
     import subprocess as _subprocess
+    from dms.core import cleanup as cleanup_module
 
     source = tmp_path / "source.jpg"
     source.write_bytes(b"jpeg-data")
 
-    def fake_run_edits(destination, clears, writes, *, soft_fail=False):
-        return True
-
-    def fake_subprocess_run(args, **kwargs):
-        return _subprocess.CompletedProcess(args, 1, stdout="", stderr="region cleanup failed")
+    def fake_cleanup_run(_exiftool, _path, options):
+        return _subprocess.CompletedProcess(options, 1, stdout="", stderr="region cleanup failed")
 
     monkeypatch.setattr(spoofer_module, "get_exiftool_path", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", fake_run_edits)
-    monkeypatch.setattr(spoofer_module.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cleanup_module, "require_exiftool", lambda: "exiftool")
+    monkeypatch.setattr(cleanup_module, "run_exiftool_with_argfile", fake_cleanup_run)
+    monkeypatch.setattr(cleanup_module, "remove_exiftool_signature", lambda *args: None)
 
     report = FileReport(
         path=source,
@@ -610,22 +603,21 @@ def test_reports_info_code_when_region_cleanup_fails(tmp_path, monkeypatch) -> N
 
 def test_reports_info_code_when_non_region_cleanup_fails(tmp_path, monkeypatch) -> None:
     import subprocess as _subprocess
+    from dms.core import cleanup as cleanup_module
 
     source = tmp_path / "source.jpg"
     source.write_bytes(b"jpeg-data")
 
-    def fake_run_edits(destination, clears, writes, *, soft_fail=False):
-        if "EXIF:AccelerationVector" in clears:
-            return False
-        return True
-
-    def fake_subprocess_run(args, **kwargs):
-        return _subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+    def fake_cleanup_run(_exiftool, _path, options):
+        if "-EXIF:AccelerationVector=" in options:
+            return _subprocess.CompletedProcess(options, 1, stdout="", stderr="tag cleanup failed")
+        return _subprocess.CompletedProcess(options, 0, stdout="", stderr="")
 
     monkeypatch.setattr(spoofer_module, "get_exiftool_path", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", fake_run_edits)
-    monkeypatch.setattr(spoofer_module.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cleanup_module, "require_exiftool", lambda: "exiftool")
+    monkeypatch.setattr(cleanup_module, "run_exiftool_with_argfile", fake_cleanup_run)
+    monkeypatch.setattr(cleanup_module, "remove_exiftool_signature", lambda *args: None)
 
     report = FileReport(
         path=source,
@@ -1095,25 +1087,22 @@ def test_device_spoof_clears_makernotes_and_thumbnail() -> None:
 
 def test_guided_spoof_deletes_region_and_always_delete_tags(tmp_path, monkeypatch) -> None:
     import subprocess as _subprocess
+    from dms.core import cleanup as cleanup_module
     from dms.core.constants import REGION_XMP_NUKE_ARGS
 
     source = tmp_path / "source.jpg"
     source.write_bytes(b"jpeg-data")
-    captured_clears: list[list[str]] = []
-    captured_subprocess_args: list[list[str]] = []
+    captured_options: list[list[str]] = []
 
-    def fake_run_edits(destination, clears, writes, *, soft_fail=False):
-        captured_clears.append(list(clears))
-        return True
-
-    def fake_subprocess_run(args, **kwargs):
-        captured_subprocess_args.append(list(args))
-        return _subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+    def fake_cleanup_run(_exiftool, _path, options):
+        captured_options.append(list(options))
+        return _subprocess.CompletedProcess(options, 0, stdout="", stderr="")
 
     monkeypatch.setattr(spoofer_module, "get_exiftool_path", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", fake_run_edits)
-    monkeypatch.setattr(spoofer_module.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(spoofer_module, "_run_exiftool_edits", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cleanup_module, "require_exiftool", lambda: "exiftool")
+    monkeypatch.setattr(cleanup_module, "run_exiftool_with_argfile", fake_cleanup_run)
+    monkeypatch.setattr(cleanup_module, "remove_exiftool_signature", lambda *args: None)
 
     report = FileReport(
         path=source,
@@ -1127,9 +1116,9 @@ def test_guided_spoof_deletes_region_and_always_delete_tags(tmp_path, monkeypatc
 
     apply_spoof(report, SpoofProfile(gps_mode="manual", gps_target=None, author="Bob", dates_mode="keep"))
 
-    assert any(any(arg in REGION_XMP_NUKE_ARGS for arg in call) for call in captured_subprocess_args)
-    all_clears = [tag for batch in captured_clears for tag in batch]
-    assert "EXIF:AccelerationVector" in all_clears
+    assert any(any(arg in REGION_XMP_NUKE_ARGS for arg in options) for options in captured_options)
+    all_options = [option for batch in captured_options for option in batch]
+    assert "-EXIF:AccelerationVector=" in all_options
 
 
 @pytest.mark.skipif(not get_exiftool_path(), reason="exiftool is required for spoof tests")

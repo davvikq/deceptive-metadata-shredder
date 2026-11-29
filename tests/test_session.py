@@ -324,8 +324,8 @@ def test_frozen_get_log_path_uses_platform_log_dirs(tmp_path, monkeypatch) -> No
 
 
 def test_batch_worker_clean_residual_strips_signature_and_restores_dates(tmp_path, monkeypatch) -> None:
-    import subprocess
     from datetime import datetime
+    from dms.core import cleanup as cleanup_module
     from dms.interfaces.gui import app as app_mod
 
     target = tmp_path / "photo.jpg"
@@ -338,21 +338,19 @@ def test_batch_worker_clean_residual_strips_signature_and_restores_dates(tmp_pat
             MetaField("XMP:Rights", "Rights", "Rights", "Secret", "other", True, True, is_computed=False, status="risk"),
         ],
     )
-    sig_calls: list[Path] = []
+    calls: list[tuple[Path, list[str]]] = []
     fs_calls: list[tuple[Path, datetime]] = []
 
-    monkeypatch.setattr(app_mod, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(
-        app_mod.subprocess,
-        "run",
-        lambda args, **_kwargs: subprocess.CompletedProcess(args, 0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(app_mod, "remove_exiftool_signature", lambda p, _et: sig_calls.append(p))
+    def fake_clean(path: Path, fields, **_kwargs):
+        calls.append((path, [field.exiftool_tag for field in fields]))
+        return cleanup_module.CleanupResult(removed=1)
+
+    monkeypatch.setattr(app_mod, "clean_residual_tags", fake_clean)
     monkeypatch.setattr(app_mod, "set_filesystem_dates", lambda p, dt: fs_calls.append((p, dt)))
 
     worker = app_mod.BatchWorker([], "spoof_clean", "en")
     removed = worker._clean_residual(report)
 
     assert removed == 1
-    assert sig_calls == [target]
+    assert calls == [(target, ["XMP:Rights"])]
     assert fs_calls == [(target, datetime(2020, 3, 4, 5, 6, 7))]

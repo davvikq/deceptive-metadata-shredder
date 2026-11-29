@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import (
@@ -24,6 +23,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from dms.config import DATA_DIR
+
 _CONTINENT_POLYGONS: list[list[tuple[float, float]]] | None = None
 
 
@@ -33,7 +34,7 @@ def _load_continent_outlines() -> list[list[tuple[float, float]]]:
     if _CONTINENT_POLYGONS is not None:
         return _CONTINENT_POLYGONS
 
-    geojson_path = Path(__file__).resolve().parent.parent.parent.parent / "data" / "countries.geojson"
+    geojson_path = DATA_DIR / "countries.geojson"
     polygons: list[list[tuple[float, float]]] = []
     if not geojson_path.exists():
         _CONTINENT_POLYGONS = polygons

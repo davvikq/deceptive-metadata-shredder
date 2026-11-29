@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 import copy
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QThread, Signal
@@ -34,14 +33,27 @@ from PySide6.QtWidgets import (
 )
 
 from dms.core import analyzer
+from dms.core.cleanup import clean_residual_tags, is_always_delete_field, is_region_field
 from dms.core.error_messages import classify_exiftool_error, get_error
 from datetime import datetime
 from dms.core.models import FileReport, MetaField, parse_metadata_datetime
-from dms.core.constants import ALWAYS_DELETE_PREFIXES, ALWAYS_DELETE_TAGS, REGION_XMP_NUKE_ARGS
-from dms.core.exiftool_tags import validate_exif_tag
+from dms.core.report_state import (
+    SYSTEM_DATE_KEYS,
+    canonical_key,
+    date_anchor,
+    field_aliases,
+    matches_field_keys,
+    report_diff,
+)
+from dms.core.session import (
+    FileSession,
+    apply_states_to_report,
+    expand_linked_keys,
+    plan_batch_destinations,
+    populate_session_keys,
+    record_change,
+)
 from dms.core.sanitizer import remove_all, remove_field
-from dms.core.utils import EXIFTOOL_TEXT_KWARGS, EXIFTOOL_TIMEOUT, get_subprocess_flags, remove_exiftool_signature
-from dms.config import require_exiftool
 from dms.core.spoofer import apply_field_spoof, apply_smart_spoof, set_filesystem_dates, spoof_filesystem_dates
 from dms.interfaces.gui.screens.screen_batch import ScreenBatch
 from dms.interfaces.gui.screens.screen_compare import ScreenCompare
@@ -55,6 +67,18 @@ from dms.interfaces.gui.widgets.toast import Toast
 _CLOSE_JOIN_TIMEOUT_MS = 5_000
 _STALE_TEMP_MAX_AGE_SECONDS = 24 * 3600
 _ACTIVE_TEMP_DIRS: set[Path] = set()
+
+# Private aliases keep the existing GUI/tests API while the logic lives in dms.core.
+_SYSTEM_DATE_KEYS = SYSTEM_DATE_KEYS
+_canonical_key = canonical_key
+_field_aliases = field_aliases
+_expand_linked_keys = expand_linked_keys
+_record_change = record_change
+_populate_session_keys = populate_session_keys
+_apply_states_to_report = apply_states_to_report
+_plan_batch_destinations = plan_batch_destinations
+_is_always_delete_field = is_always_delete_field
+_is_region_field = is_region_field
 
 
 def _cleanup_registered_temp_dirs() -> None:
@@ -278,147 +302,6 @@ class DMSOutputWarningDialog(QDialog):
         self.accept()
 
 
-@dataclass(slots=True)
-class FileSession:
-    """Original path, temp work copy, and before/after reports."""
-
-    original_path: Path
-    work_path: Path
-    original_report: FileReport
-    current_report: FileReport
-    spoofed_keys: set[str] = field(default_factory=set)
-    removed_keys: set[str] = field(default_factory=set)
-    temp_dir: Path | None = None
-    is_modified: bool = False
-    spoofed_dates_anchor: datetime | None = None
-    output_suffix: str = "cleaned"
-
-
-def _plan_batch_destinations(sessions: list[FileSession], output_dir: Path) -> list[tuple[FileSession, Path]]:
-    planned: list[tuple[FileSession, Path]] = []
-    used: set[str] = set()
-    for session in sessions:
-        orig = session.original_path
-        suffix = session.output_suffix or "cleaned"
-        candidate = output_dir / f"{orig.stem}_{suffix}{orig.suffix}"
-        counter = 2
-        while candidate.name.lower() in used:
-            candidate = output_dir / f"{orig.stem}_{counter}_{suffix}{orig.suffix}"
-            counter += 1
-        used.add(candidate.name.lower())
-        planned.append((session, candidate))
-    return planned
-
-
-LINKED_TAGS = {
-    "datetimeoriginal": ["datetimeoriginal", "subsectimeoriginal", "capturedat"],
-    "createdate": ["datecreated", "creationdate", "capturedat", "xmpdatecreated"],
-    "modifydate": ["modifiedat", "pdfmodified", "metadatadate"],
-    "gpsdatetime": ["gpsdatestamp", "gpstimestamp", "gpsdatetime"],
-    "gpslatitude": ["gpsposition", "gpslatituderef", "gpslongituderef", "gpslongitude", "gpsaltitude", "gpsaltituderef"],
-    "make": ["devicemake", "devicemodel", "lensmodel", "lensid", "lensmake", "creatortool", "software", "model"],
-    "author": ["creator", "artist", "xmpcreator", "dccreator"],
-    # exiftool updates FileModify/Access/Create together — link keys for UI state.
-    "filemodifydate": ["fileaccessdate", "filecreatedate"],
-    "datecreated": ["createdate", "creationdate", "capturedat", "xmpdatecreated"],
-}
-
-_SYSTEM_DATE_KEYS: frozenset[str] = frozenset({"FileModifyDate", "FileAccessDate", "FileCreateDate"})
-
-
-def _canonical_key(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", str(value).lower())
-
-
-def _field_aliases(field: MetaField) -> set[str]:
-    aliases = {
-        _canonical_key(field.key),
-        _canonical_key(field.label),
-        _canonical_key(field.exiftool_tag),
-        _canonical_key(field.exiftool_tag.split(":")[-1]),
-        _canonical_key(field.exiftool_tag.split(".")[-1]),
-    }
-    return {item for item in aliases if item}
-
-
-def _expand_linked_keys(key: str) -> set[str]:
-    canonical = _canonical_key(key)
-    expanded = {canonical}
-    for source, linked in LINKED_TAGS.items():
-        linked_set = {_canonical_key(item) for item in linked}
-        if canonical == source or canonical in linked_set:
-            expanded.add(source)
-            expanded.update(linked_set)
-    return expanded
-
-
-def _record_change(session: FileSession, key: str, state: str) -> None:
-    target = session.spoofed_keys if state == "spoofed" else session.removed_keys
-    other = session.removed_keys if state == "spoofed" else session.spoofed_keys
-    for expanded in _expand_linked_keys(key):
-        target.add(expanded)
-        other.discard(expanded)
-
-
-def _populate_session_keys(session: FileSession) -> None:
-    original_by_key = {f.key: str(f.value) for f in session.original_report.fields}
-    current_by_key = {f.key: str(f.value) for f in session.current_report.fields}
-    session.spoofed_keys.clear()
-    session.removed_keys.clear()
-    for key, orig_val in original_by_key.items():
-        cur_val = current_by_key.get(key)
-        if cur_val is None:
-            _record_change(session, key, "removed")
-        elif orig_val != cur_val:
-            _record_change(session, key, "spoofed")
-
-
-def _apply_states_to_report(session: FileSession) -> None:
-    for field in session.current_report.fields:
-        aliases = _field_aliases(field)
-        if aliases & session.removed_keys:
-            field.status = "removed"
-        elif aliases & session.spoofed_keys:
-            field.status = "spoofed"
-        else:
-            field.status = "risk" if field.is_sensitive else "clean"
-
-
-def _is_exiftool_warnings_only(stderr: str) -> bool:
-    if not stderr:
-        return True
-    for line in stderr.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("Warning:"):
-            continue
-        if stripped.startswith("Error: [minor]"):
-            continue
-        if stripped == "Nothing to do.":
-            continue
-        return False
-    return True
-
-
-def _is_always_delete_field(meta_field: MetaField) -> bool:
-    normalized = meta_field.key.split(":")[-1].split(".")[-1]
-    if normalized in ALWAYS_DELETE_TAGS:
-        return True
-    for prefix in ALWAYS_DELETE_PREFIXES:
-        if normalized.startswith(prefix):
-            return True
-    return False
-
-
-def _is_region_field(meta_field: MetaField) -> bool:
-    normalized = meta_field.key.split(":")[-1].split(".")[-1]
-    for prefix in ALWAYS_DELETE_PREFIXES:
-        if normalized.startswith(prefix):
-            return True
-    return False
-
-
 def _select_residual_fields(report: FileReport, spoofed_keys: set[str]) -> list[MetaField]:
     spoofed_categories: set[str] = set()
     for field in report.fields:
@@ -441,20 +324,6 @@ def _select_residual_fields(report: FileReport, spoofed_keys: set[str]) -> list[
             continue
         residual.append(field)
     return residual
-
-
-def _nuke_region_blocks(target: Path) -> None:
-    exiftool = require_exiftool()
-    args = [exiftool, "-overwrite_original", "-m"]
-    args.extend(REGION_XMP_NUKE_ARGS)
-    args.append(str(target))
-    subprocess.run(
-        args,
-        capture_output=True,
-        timeout=EXIFTOOL_TIMEOUT,
-        creationflags=get_subprocess_flags(),
-        **EXIFTOOL_TEXT_KWARGS,
-    )
 
 
 def get_log_path() -> Path:
@@ -649,71 +518,23 @@ class BatchWorker(QThread):
     def _clean_residual(self, report: FileReport, session: FileSession | None = None) -> int:
         spoofed = session.spoofed_keys if session is not None else set()
         residual_fields = _select_residual_fields(report, spoofed)
-
         logging.debug(
             "batch _clean_residual: spoofed_keys=%s, residual=%s",
             spoofed, [f.key for f in residual_fields],
         )
-
-        always_delete = [
-            field for field in report.fields
-            if _is_always_delete_field(field)
-        ]
-
-        has_region = any(_is_region_field(f) for f in always_delete)
-        if has_region:
-            _nuke_region_blocks(report.path)
-
-        non_region_ad = [f for f in always_delete if not _is_region_field(f)]
-        all_standard = residual_fields + [
-            f for f in non_region_ad
-            if f.exiftool_tag not in {r.exiftool_tag for r in residual_fields}
-        ]
-        total = len(residual_fields) + len(always_delete)
-        ran_exiftool = has_region
-        if all_standard:
-            exiftool = require_exiftool()
-            args = [exiftool, "-m"]
-            for field in all_standard:
-                try:
-                    safe = validate_exif_tag(field.exiftool_tag)
-                except ValueError:
-                    logging.warning(
-                        "Skipping residual field: file=%s key=%s tag=%r",
-                        report.path,
-                        field.key,
-                        field.exiftool_tag,
-                    )
-                    continue
-                args.append(f"-{safe}=")
-            if len(args) > 2:
-                args.extend(["-overwrite_original", str(report.path)])
-                result = subprocess.run(
-                    args,
-                    capture_output=True,
-                    timeout=EXIFTOOL_TIMEOUT,
-                    creationflags=get_subprocess_flags(),
-                    **EXIFTOOL_TEXT_KWARGS,
-                )
-                stderr = (result.stderr or "").strip()
-                if result.returncode != 0 and not _is_exiftool_warnings_only(stderr):
-                    raise RuntimeError(stderr or "Failed to clean residual fields.")
-                ran_exiftool = True
-        if ran_exiftool:
-            remove_exiftool_signature(report.path, require_exiftool())
-            anchor_date = next(
-                (
-                    parsed
-                    for field in report.fields
-                    if field.category == "dates"
-                    and field.key not in _SYSTEM_DATE_KEYS
-                    and (parsed := parse_metadata_datetime(field.value)) is not None
-                ),
-                None,
-            )
+        always_delete = [field for field in report.fields if _is_always_delete_field(field)]
+        result = clean_residual_tags(
+            report.path,
+            residual_fields,
+            always_delete_fields=always_delete,
+        )
+        if not result.ok:
+            raise RuntimeError(result.error or "Failed to clean residual fields.")
+        if result.removed:
+            anchor_date = date_anchor(report)
             if anchor_date is not None:
                 set_filesystem_dates(report.path, anchor_date)
-        return total
+        return result.removed
 
     def run(self) -> None:  # pragma: no cover - thread bridge
         # Long-running steps (analyze, exiftool) cannot be aborted mid-call without core support;
@@ -765,24 +586,15 @@ class BatchWorker(QThread):
                 self.file_progress.emit(index, 90)
                 session.current_report = analyzer.analyze(session.work_path)
 
-                original_by_key = {f.key: str(f.value) for f in session.original_report.fields}
-                changed_keys: set[str] = set()
-                current_keys: set[str] = set()
-                for field in session.current_report.fields:
-                    current_keys.add(field.key)
-                    orig_val = original_by_key.get(field.key)
-                    if orig_val is None or orig_val != str(field.value):
-                        changed_keys.add(field.key)
-                removed_keys = set(original_by_key) - current_keys
-
+                changed_tags, removed_tags = report_diff(session.original_report, session.current_report)
                 remaining_risk = sum(
                     1
                     for field in session.current_report.fields
                     if field.is_sensitive
                     and not field.is_computed
-                    and field.key not in changed_keys
-                    and field.key not in removed_keys
                     and field.key not in _SYSTEM_DATE_KEYS
+                    and not matches_field_keys(field, changed_tags)
+                    and not matches_field_keys(field, removed_tags)
                 )
                 self.file_risk_updated.emit(index, remaining_risk)
                 self.file_progress.emit(index, 100)
@@ -1348,57 +1160,14 @@ class MainWindow(QMainWindow):
         changed_keys = {field.key for field in display_fields}
 
         def task() -> Path:
-            exiftool = require_exiftool()
             target = self.current_report.path
-
-            has_region = any(_is_region_field(f) for f in always_delete_fields)
-            if has_region:
-                _nuke_region_blocks(target)
-
-            non_region_ad = [f for f in always_delete_fields if not _is_region_field(f)]
-            tags_to_clear: list[str] = []
-            for field in residual_fields:
-                try:
-                    safe = validate_exif_tag(field.exiftool_tag)
-                except ValueError:
-                    logging.warning(
-                        "Skipping residual field: file=%s key=%s tag=%r",
-                        target,
-                        field.key,
-                        field.exiftool_tag,
-                    )
-                    continue
-                tags_to_clear.append(f"-{safe}=")
-            seen: set[str] = {field.exiftool_tag for field in residual_fields}
-            for field in non_region_ad:
-                if field.exiftool_tag not in seen:
-                    try:
-                        safe = validate_exif_tag(field.exiftool_tag)
-                    except ValueError:
-                        logging.warning(
-                            "Skipping residual field: file=%s key=%s tag=%r",
-                            target,
-                            field.key,
-                            field.exiftool_tag,
-                        )
-                        continue
-                    tags_to_clear.append(f"-{safe}=")
-                    seen.add(field.exiftool_tag)
-
-            if tags_to_clear:
-                args = [exiftool, "-m"] + tags_to_clear + ["-overwrite_original", str(target)]
-                result = subprocess.run(
-                    args,
-                    capture_output=True,
-                    timeout=EXIFTOOL_TIMEOUT,
-                    creationflags=get_subprocess_flags(),
-                    **EXIFTOOL_TEXT_KWARGS,
-                )
-                stderr = (result.stderr or "").strip()
-                if result.returncode != 0 and not _is_exiftool_warnings_only(stderr):
-                    raise RuntimeError(stderr or "Failed to remove residual fields.")
-
-            remove_exiftool_signature(target, exiftool)
+            result = clean_residual_tags(
+                target,
+                residual_fields,
+                always_delete_fields=always_delete_fields,
+            )
+            if not result.ok:
+                raise RuntimeError(result.error or "Failed to remove residual fields.")
             return target
 
         def on_success(path: Path) -> None:
@@ -2017,10 +1786,6 @@ class MainWindow(QMainWindow):
         worker.result.connect(lambda payload, orig=path: self._on_report_ready(orig, payload[1], payload[0], payload[2]))
         worker.error.connect(lambda message, current=worker: self._handle_worker_error(message, current))
         worker.start()
-
-    def _handle_load_error(self, message: str, temp_dir: Path | None, worker: QThread) -> None:
-        _remove_tracked_temp_dir(temp_dir)
-        self._handle_worker_error(message, worker)
 
     def _on_report_ready(self, original_path: Path, work_path: Path, temp_dir: Path, report: FileReport) -> None:
         self.report_screen.set_busy(False)

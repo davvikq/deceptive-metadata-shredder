@@ -285,7 +285,7 @@ class ScreenBatch(QWidget):
         locale = self.locale_getter()
         self.header_label.setText(tr(locale, "batch_title"))
         self.add_more_button.setText(tr(locale, "batch_add_more"))
-        self.mode_label.setText("Mode:")
+        self.mode_label.setText(tr(locale, "batch_mode_label"))
         self.radio_remove.setText(tr(locale, "mode_remove"))
         self.radio_spoof.setText(tr(locale, "mode_spoof"))
         self.radio_spoof_clean.setText(tr(locale, "mode_spoof_clean"))
@@ -312,7 +312,7 @@ class ScreenBatch(QWidget):
             card.openRequested.connect(self.openItemRequested)
             self.cards.append(card)
             self.container_layout.insertWidget(self.container_layout.count() - 1, card)
-        self.header_label.setText(f"{len(paths)} files")
+        self.header_label.setText(tr(locale, "batch_file_count", n=len(paths)))
         self.btn_save_all.setEnabled(False)
         self.hint_label.setVisible(bool(paths))
 
@@ -326,7 +326,8 @@ class ScreenBatch(QWidget):
             card.deleteLater()
             for idx, item in enumerate(self.cards):
                 item.index = idx
-            self.header_label.setText(f"{len(self.cards)} files")
+            locale = self.locale_getter()
+            self.header_label.setText(tr(locale, "batch_file_count", n=len(self.cards)))
             self.hint_label.setVisible(bool(self.cards) and all(card._status == "ready" for card in self.cards))
 
     def update_started(self, index: int) -> None:

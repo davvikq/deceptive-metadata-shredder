@@ -124,6 +124,41 @@ def test_batch_returns_failure_when_clean_leaves_residual(tmp_path, monkeypatch)
     assert "left" in result.output
 
 
+def test_batch_accepts_absolute_glob(tmp_path, monkeypatch) -> None:
+    first = tmp_path / "a.jpg"
+    second = tmp_path / "b.jpg"
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    processed: list[str] = []
+
+    def fake_process_clean(file: Path, output: Path | None = None, **_kwargs):
+        processed.append(file.name)
+        result = output or file.with_name(f"{file.stem}_cleaned{file.suffix}")
+        result.write_bytes(file.read_bytes())
+        return result, 1
+
+    monkeypatch.setattr(cli.analyzer, "analyze", lambda path: _report(Path(path)))
+    monkeypatch.setattr(cli.analyzer, "verify", lambda path: [])
+    monkeypatch.setattr(cli, "_process_clean", fake_process_clean)
+
+    result = runner.invoke(cli.app, ["batch", str(tmp_path / "*.jpg"), "--mode", "clean", "--yes"])
+
+    assert result.exit_code == 0
+    assert processed == ["a.jpg", "b.jpg"]
+
+
+def test_expand_batch_inputs_supports_absolute_globs(tmp_path) -> None:
+    first = tmp_path / "first.jpg"
+    second = tmp_path / "second.jpg"
+    ignored = tmp_path / "notes.txt"
+    for path in (first, second, ignored):
+        path.write_bytes(b"x")
+
+    expanded = cli._expand_batch_inputs([tmp_path / "*.jpg"])
+
+    assert expanded == [first, second]
+
+
 def test_dms_output_detection() -> None:
     # Positive: names that DMS generates
     assert looks_like_dms_output(Path("photo_cleaned.jpg")) is True

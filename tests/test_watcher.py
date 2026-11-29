@@ -177,8 +177,8 @@ def test_watcher_forwards_pdf_strip_flags(tmp_path, monkeypatch) -> None:
 
 
 def test_watcher_spoof_clean_strips_residual_signature_and_restores_dates(tmp_path, monkeypatch) -> None:
-    import subprocess
     from datetime import datetime
+    from dms.core import cleanup as cleanup_module
     from dms.core.models import MetaField
 
     source = tmp_path / "photo.jpg"
@@ -210,26 +210,20 @@ def test_watcher_spoof_clean_strips_residual_signature_and_restores_dates(tmp_pa
         out.write_bytes(b"spoofed")
         return out, ["dates"], []
 
-    exiftool_calls: list[list[str]] = []
-    sig_calls: list[Path] = []
+    calls: list[tuple[Path, list[str]]] = []
     fs_calls: list[tuple[Path, datetime]] = []
+
+    def fake_clean(path: Path, fields, **_kwargs):
+        calls.append((path, [field.exiftool_tag for field in fields]))
+        return cleanup_module.CleanupResult(removed=1)
 
     monkeypatch.setattr(watcher.analyzer, "analyze", fake_analyze)
     monkeypatch.setattr(watcher, "apply_smart_spoof", fake_apply_smart_spoof)
-    monkeypatch.setattr(watcher, "require_exiftool", lambda: "exiftool")
-    monkeypatch.setattr(
-        watcher.subprocess,
-        "run",
-        lambda args, **_kwargs: exiftool_calls.append(list(args)) or subprocess.CompletedProcess(args, 0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(watcher, "remove_exiftool_signature", lambda p, _et: sig_calls.append(p))
+    monkeypatch.setattr(watcher, "clean_residual_tags", fake_clean)
     monkeypatch.setattr(watcher, "set_filesystem_dates", lambda p, dt: fs_calls.append((p, dt)))
 
     handler = DMSEventHandler(mode="spoof_clean")
     handler.process(source)
 
-    assert len(exiftool_calls) == 1
-    assert "-m" in exiftool_calls[0]
-    assert "-XMP:Rights=" in exiftool_calls[0]
-    assert sig_calls == [dest]
+    assert calls == [(dest, ["XMP:Rights"])]
     assert fs_calls == [(dest, datetime(2021, 5, 10, 8, 30, 0))]

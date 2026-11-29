@@ -7,6 +7,7 @@ import random
 from functools import lru_cache
 
 from shapely.geometry import Point, shape
+from shapely.strtree import STRtree
 
 from dms.config import DATA_DIR
 
@@ -55,11 +56,27 @@ def _load_geometries() -> list[tuple[str, object, tuple[float, float, float, flo
     return items
 
 
+@lru_cache(maxsize=1)
+def _load_country_index():
+    items = _load_geometries()
+    return items, STRtree([geometry for _code, geometry, _bounds in items])
+
+
+@lru_cache(maxsize=1)
+def _load_geometries_by_code() -> dict[str, list[tuple[object, tuple[float, float, float, float]]]]:
+    by_code: dict[str, list[tuple[object, tuple[float, float, float, float]]]] = {}
+    for code, geometry, bounds in _load_geometries():
+        by_code.setdefault(code.upper(), []).append((geometry, bounds))
+    return by_code
+
+
 def get_country(lat: float, lon: float) -> str:
     """Return the country code for the given coordinate."""
 
     point = Point(lon, lat)
-    for code, geometry, _bounds in _load_geometries():
+    items, tree = _load_country_index()
+    for index in tree.query(point):
+        code, geometry, _bounds = items[int(index)]
         if geometry.contains(point) or geometry.touches(point):
             return code
     return "ZZ"
@@ -68,11 +85,7 @@ def get_country(lat: float, lon: float) -> str:
 def get_random_point_in_country(country_code: str) -> tuple[float, float]:
     """Return a guaranteed point inside the requested country polygon."""
 
-    matches = [
-        (geometry, bounds)
-        for code, geometry, bounds in _load_geometries()
-        if code.upper() == country_code.upper()
-    ]
+    matches = _load_geometries_by_code().get(country_code.upper(), [])
     if not matches:
         return NEUTRAL_WATERS
 
